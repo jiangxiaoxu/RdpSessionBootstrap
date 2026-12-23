@@ -2,7 +2,7 @@
 
 Windows 开机登录辅助工具. 服务启动后连续 10 秒未发现任何已登录用户会话, 才会用安装账号连接本机 RDP (`127.0.0.1:3389`). 登录成功后, 服务等待桌面就绪, 只关闭自己的 RDP 客户端并保留会话, 让登录后自启动的程序继续运行.
 
-本文介绍本地构建的 `0.2.0`. 如需此版本, 请按 [BUILD.md](BUILD.md) 构建. 已发布版本见 [GitHub Releases](https://github.com/jiangxiaoxu/RdpSessionBootstrap/releases/latest), 也可[下载 0.1.0 单文件安装器](https://github.com/jiangxiaoxu/RdpSessionBootstrap/releases/download/v0.1.0/RdpSessionBootstrap-Setup-0.1.0.exe).
+**[下载 0.2.0 单文件安装器](https://github.com/jiangxiaoxu/RdpSessionBootstrap/releases/download/v0.2.0/RdpSessionBootstrap-Setup-0.2.0.exe)** · [SHA-256 校验文件](https://github.com/jiangxiaoxu/RdpSessionBootstrap/releases/download/v0.2.0/RdpSessionBootstrap-Setup-0.2.0.exe.sha256) · [最新发布说明](https://github.com/jiangxiaoxu/RdpSessionBootstrap/releases/latest)
 
 ## 安装要求
 
@@ -62,4 +62,4 @@ C:\ProgramData\RdpSessionBootstrap\logs
 
 旧版已在本机验证重启后通过本机 RDP 登录、等待 5 秒后断开并保留会话, 以及后续外部 RDP 连接复用同一会话. 旧版还完成了 Windows x64 构建、升级文件替换、配置保留和失败恢复测试, 目录权限修复通过了普通权限进程访问测试和隔离模型验证.
 
-`0.2.0` 的完整安装、升级、卸载及 UAC 流程仍需实机验收. 新版开机登录、证书续期及会话保留的验收项目见 [BUILD.md](BUILD.md#验证).
+`0.2.0` 已通过 17 项时序与会话测试及 15 项证书选择测试. 已在 Windows 上验证原地升级、证书变更识别和已有用户时跳过登录. 无人登录时的冷启动、实际桌面就绪通知时序、会话接管及完整安装与卸载流程仍待实机验收, 详见 [BUILD.md](BUILD.md#验证).
