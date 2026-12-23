@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Security;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 
@@ -12,6 +11,7 @@ public static class Program
 {
     const string Root = @"C:\ProgramData\RdpSessionBootstrap";
     const string Name = "RdpSessionBootstrap";
+    const string Description = "Wait 10 seconds for a user logon. If nobody is signed in, sign in locally via RDP and close only the bootstrap client once the desktop is ready (1-5 seconds).";
     static readonly string CredentialPath = Path.Combine(Root, "private", "credential.dpapi");
     static readonly string ConfigPath = Path.Combine(Root, "private", "config.json");
     static readonly string ClientPath = Path.Combine(Root, "client", "sfreerdp.exe");
@@ -20,9 +20,10 @@ public static class Program
     static readonly Native.ServiceMain MainCallback = ServiceMain;
     static readonly Native.Handler HandlerCallback = Control;
     record Config(string Username, string Domain, string AccountSid, string CertificateSha256);
-    static Config? activeConfig;
+    static volatile bool logonObserved;
+    static volatile int desktopReadySessionId = -1;
     static RunLog? runLog;
-    record Session(int Id, string User, string Sid, int State);
+    record Session(int Id, string Sid, int State);
 
     static int Main(string[] args) { Console.OutputEncoding = Encoding.UTF8;
         try
@@ -30,6 +31,7 @@ public static class Program
             switch (args.FirstOrDefault()?.ToLowerInvariant())
             {
                 case "install": return Install(args);
+                case "upgrade": Upgrade(); return 0;
                 case "uninstall": return Uninstall(args);
                 case "status": case "dry-run": Status(); return 0;
                 case "service":
@@ -37,7 +39,7 @@ public static class Program
                     if (!Native.StartServiceCtrlDispatcher(table)) throw new System.ComponentModel.Win32Exception();
                     return 0;
                 default:
-                    Console.WriteLine("Usage: RdpSessionBootstrap.exe install | uninstall | status | dry-run | service");
+                    Console.WriteLine("Usage: RdpSessionBootstrap.exe install | upgrade | uninstall | status | dry-run | service");
                     return 2;
             }
         }
@@ -66,16 +68,6 @@ public static class Program
         string installed = Path.GetFullPath(Root) + Path.DirectorySeparatorChar;
         if (Path.GetFullPath(AppContext.BaseDirectory).StartsWith(installed, StringComparison.OrdinalIgnoreCase))
             throw new Exception("请使用安装包中的 Setup.exe, 不要从安装目录执行此命令.");
-    }
-
-    static string CertificateFingerprint()
-    {
-        using var store = new X509Store("Remote Desktop", StoreLocation.LocalMachine);
-        store.Open(OpenFlags.ReadOnly);
-        var certificates = store.Certificates.Cast<X509Certificate2>()
-            .Where(c => c.NotBefore <= DateTime.Now && c.NotAfter > DateTime.Now).ToArray();
-        if (certificates.Length != 1) throw new Exception("无法唯一确定本机 RDP certificate, 安装已停止.");
-        return certificates[0].GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
     }
 
     static byte[] ReadAndValidatePassword(Config account)
@@ -237,6 +229,8 @@ public static class Program
                 ?? throw new IOException("升级时无法打开卸载登记.");
             RunSc("config", Name, "start=", "auto");
             uninstall.SetValue("DisplayVersion", currentText);
+            try { RunSc("description", Name, Description); }
+            catch { uninstall.SetValue("DisplayVersion", installed.ToString(3)); throw; }
         }
         catch (Exception error)
         {
@@ -273,7 +267,7 @@ public static class Program
         string name = identity.Name;
         int slash = name.IndexOf('\\');
         if (slash <= 0) throw new Exception("当前账号不是 DOMAIN\\Username 格式.");
-        var config = new Config(name[(slash + 1)..], name[..slash], identity.User!.Value, CertificateFingerprint());
+        var config = new Config(name[(slash + 1)..], name[..slash], identity.User!.Value, RdpCertificate.Resolve(null));
         string clientSource = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "client"));
         if (!File.Exists(Path.Combine(clientSource, "sfreerdp.exe"))) throw new Exception("安装包缺少 RDP client.");
         byte[] secret = suppliedPassword == null ? ReadAndValidatePassword(config) : ValidatePassword(suppliedPassword, config);
@@ -297,7 +291,7 @@ public static class Program
             if (QueryOwnServiceStatus() == null)
                 RunSc("create", Name, "binPath=", "\"" + Path.Combine(Root, "app", "RdpSessionBootstrap.exe") + "\" service", "start=", "auto", "obj=", "LocalSystem", "depend=", "TermService", "DisplayName=", "RDP Session Bootstrap");
             else RunSc("config", Name, "binPath=", "\"" + Path.Combine(Root, "app", "RdpSessionBootstrap.exe") + "\" service", "start=", "auto", "obj=", "LocalSystem", "depend=", "TermService");
-            RunSc("description", Name, "Local RDP logon for the installation account on boot; disconnect 5 seconds after a new session becomes active.");
+            RunSc("description", Name, Description);
             using (var uninstall = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RdpSessionBootstrap"))
             {
                 uninstall.SetValue("DisplayName", "RDP Session Bootstrap");
@@ -374,17 +368,20 @@ public static class Program
 
     static void Status()
     {
-        if (File.Exists(ConfigPath)) { activeConfig = CheckClientAndConfig(); Console.WriteLine("固定目标: 127.0.0.1 / " + activeConfig.Domain + @"\" + activeConfig.Username); }
-        Console.WriteLine("Client: " + (File.Exists(ClientPath) ? "present" : "missing"));
+        Config config = CheckClientAndConfig();
+        Console.WriteLine("固定目标: 127.0.0.1 / " + config.Domain + @"\" + config.Username);
+        Console.WriteLine("Client: present");
         Console.WriteLine("Credential: " + (File.Exists(CredentialPath) ? "enrolled" : "not enrolled"));
-        foreach (Session s in Sessions().Where(IsTarget)) Console.WriteLine($"已有目标账号 session {s.Id}, state={s.State}; service 将跳过登录.");
-        if (File.Exists(ConfigPath)) Console.WriteLine("Certificate config: present");
-        Console.WriteLine("dry-run/status 不进行认证或解密.");
+        foreach (Session s in UserSessions()) Console.WriteLine($"已有用户会话 {s.Id}, state={s.State}; service 将跳过登录.");
+        string pin = RdpCertificate.Resolve(config.CertificateSha256);
+        Console.WriteLine(pin.Equals(config.CertificateSha256, StringComparison.OrdinalIgnoreCase)
+            ? "Certificate: matches saved SHA-256" : "Certificate: verified local renewal, pending refresh");
+        Console.WriteLine("dry-run/status 不进行认证、解密或配置写入.");
     }
 
     static void ServiceMain(int argc, IntPtr argv)
     {
-        statusHandle = Native.RegisterServiceCtrlHandler(Name, HandlerCallback);
+        statusHandle = Native.RegisterServiceCtrlHandlerEx(Name, HandlerCallback, IntPtr.Zero);
         if (statusHandle == IntPtr.Zero) return;
         Report(2);
         Report(4);
@@ -397,93 +394,155 @@ public static class Program
         finally { Report(1); }
     }
 
-    static void Control(uint code)
+    static uint Control(uint code, uint eventType, IntPtr eventData, IntPtr context)
     {
-        if (code is 1 or 5) { Report(3); Stop.Set(); }
-        else if (code == 4) Report(4);
+        if (code is 1 or 5) { Stop.Set(); Report(3); }
+        else if (code == 4) Report(Stop.IsSet ? 3u : 4u);
+        else if (code == Native.ServiceControlSessionChange)
+        {
+            // A short logon followed by logoff between two WTS snapshots must also cancel startup.
+            if (eventType == Native.WtsSessionLogon) logonObserved = true;
+            if (eventType == Native.WtsSessionDesktopReady && eventData != IntPtr.Zero)
+                desktopReadySessionId = Marshal.PtrToStructure<Native.WtsSessionNotification>(eventData).sessionId;
+        }
+        return 0;
     }
+
     static void Report(uint state)
     {
-        Native.ServiceStatus s = new() { type = 16, state = state, controls = state == 4 ? 5u : 0u, waitHint = 10000 };
+        Native.ServiceStatus s = new() { type = 16, state = state, controls = state == 4 ? 5u | Native.ServiceAcceptSessionChange : 0u, waitHint = 10000 };
         Native.SetServiceStatus(statusHandle, ref s);
     }
+
+    static bool CancelBeforeLogon()
+    {
+        if (!BootPolicy.ShouldCancel(() => Stop.IsSet || logonObserved, () => UserSessions().Count != 0))
+            return false;
+        Log(Stop.IsSet ? "stopped before authentication"
+            : "skipped: user session present or logon observed; no authentication attempted");
+        return true;
+    }
+
+    static bool ListenerReady()
+    {
+        try
+        {
+            using var tcp = new TcpClient();
+            using var timeout = new CancellationTokenSource(1000);
+            tcp.ConnectAsync("127.0.0.1", 3389, timeout.Token).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception e) when (e is SocketException or OperationCanceledException) { return false; }
+    }
+
+    static Config RefreshCertificate(Config config)
+    {
+        string pin = RdpCertificate.Resolve(config.CertificateSha256);
+        if (pin.Equals(config.CertificateSha256, StringComparison.OrdinalIgnoreCase)) return config;
+
+        var updated = config with { CertificateSha256 = pin };
+        string temp = ConfigPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(updated), new UTF8Encoding(false));
+            DirectoryAccess.ApplyPrivateFile(temp);
+            File.Replace(temp, ConfigPath, null);
+        }
+        finally { File.Delete(temp); }
+        Log("verified local RDP certificate renewal; updated SHA-256 pin");
+        return updated;
+    }
+
     static void Bootstrap()
     {
-        Log("boot attempt started");
-        activeConfig = CheckClientAndConfig();
-        if (Sessions().Any(IsTarget)) { Log("skipped: existing target account session; no authentication attempted"); return; }
-        if (!File.Exists(CredentialPath)) { Log("skipped: credential not enrolled"); return; }
+        Log("boot attempt started; observing user logons for 10 seconds");
         Config config = CheckClientAndConfig();
-        bool ready = false;
-        for (int i = 0; i < 60 && !Stop.IsSet; i++)
-        {
-            try { using var tcp = new TcpClient(); if (tcp.ConnectAsync("127.0.0.1", 3389).Wait(1000) && tcp.Connected) { ready = true; break; } } catch { }
-            Stop.Wait(1000);
-        }
-        if (!ready || Stop.IsSet) { Log("failed: local RDP listener unavailable within bounded wait"); return; }
-        // 就绪期间用户自行登录时不抢占其会话.
-        if (Sessions().Any(IsTarget)) { Log("skipped: target account session appeared before authentication"); return; }
+        if (!File.Exists(CredentialPath)) { Log("skipped: credential not enrolled"); return; }
+
+        var clock = Stopwatch.StartNew();
+        var policy = new BootPolicy(() => clock.ElapsedMilliseconds, ms => Stop.Wait(ms));
+        var start = policy.WaitForStart(CancelBeforeLogon, ListenerReady);
+        if (start == BootPolicy.Start.Cancelled) return;
+        if (start == BootPolicy.Start.ListenerTimeout) { Log("failed: local RDP listener unavailable within bounded wait"); return; }
+
+        config = RefreshCertificate(config);
+        if (CancelBeforeLogon()) return;
         byte[] secret = Protect(File.ReadAllBytes(CredentialPath), true);
         Process? child = null;
         try
         {
-        var psi = new ProcessStartInfo(ClientPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (string arg in new[] { "/v:127.0.0.1", "/u:" + config.Username, "/d:" + config.Domain, "/sec:nla", "/from-stdin:force", "/cert:deny,fingerprint:sha256:" + config.CertificateSha256, "/log-level:OFF" }) psi.ArgumentList.Add(arg);
-        child = Process.Start(psi) ?? throw new Exception("RDP client start failed");
-        // 不把 client output 写入日志,避免第三方输出泄漏凭据或认证数据.
-        Task stdout = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
-        Task stderr = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
-        try
-        {
-            child.StandardInput.BaseStream.Write(secret);
-            child.StandardInput.BaseStream.WriteByte(10);
-            child.StandardInput.BaseStream.Flush();
-            child.StandardInput.Close();
-        }
-        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
-        Log("one authentication attempt submitted");
-        Session? created = null;
+            var psi = new ProcessStartInfo(ClientPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (string arg in new[] { "/v:127.0.0.1", "/u:" + config.Username, "/d:" + config.Domain, "/sec:nla", "/from-stdin:force", "/cert:deny,fingerprint:sha256:" + config.CertificateSha256, "/log-level:OFF" }) psi.ArgumentList.Add(arg);
+            if (CancelBeforeLogon()) return;
+            child = Process.Start(psi) ?? throw new Exception("RDP client start failed");
+            // 不把 client output 写入日志, 避免第三方输出泄漏凭据或认证数据.
+            _ = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+            _ = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            if (CancelBeforeLogon()) return;
+            try
+            {
+                child.StandardInput.BaseStream.Write(secret);
+                child.StandardInput.BaseStream.WriteByte(10);
+                child.StandardInput.BaseStream.Flush();
+                child.StandardInput.Close();
+            }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
+            Log("one authentication attempt submitted");
 
-        for (int i = 0; i < 120 && !Stop.IsSet && !child.HasExited; i++)
-        {
-            created = Sessions().FirstOrDefault(s => IsTarget(s) && s.State == 0);
-            if (created != null) break;
-            Stop.Wait(1000);
-        }
+            var login = Stopwatch.StartNew();
+            Session? created = null;
+            while (login.Elapsed < TimeSpan.FromSeconds(120) && !Stop.IsSet && !child.HasExited)
+            {
+                var users = UserSessions(resolveSid: true);
+                if (users.Any(s => s.Sid.Length != 0 && s.Sid != config.AccountSid))
+                {
+                    Log("another user signed in; closing local client");
+                    break;
+                }
+                created = users.FirstOrDefault(s => s.State == 0 && s.Sid == config.AccountSid);
+                if (created != null) break;
+                Stop.Wait(200);
+            }
+            if (created != null)
+            {
+                Log($"target account session {created.Id} active; waiting for desktop (1-5 seconds)");
+                var reason = policy.WaitForDesktop(created.Id, () => desktopReadySessionId, () => Stop.IsSet || child.HasExited);
+                Log($"desktop wait ended ({reason}); releasing local RDP client");
+            }
+            else if (!Stop.IsSet) Log("no active target session observed; no retry");
 
-        if (created != null)
-        {
-            Log($"new target account session {created.Id} active; waiting 5 seconds before disconnect");
-            var delay = Stopwatch.StartNew();
-            while (delay.ElapsedMilliseconds < 5000 && !Stop.IsSet && !child.HasExited)
-                Stop.Wait((int)Math.Clamp(5000 - delay.ElapsedMilliseconds, 0, 100));
-            if (child.HasExited) Log("local RDP client exited during login delay; no retry");
-            else if (Stop.IsSet) Log("service stopped during login delay");
-            else Log("login delay completed; closing local RDP client");
-        }
-        else Log("failed: no target account session observed; no retry");
-        // 其他 RDP 连接可能已接管同一 session. 只关闭本次 client, 不按 session ID 断开连接.
-        if (!child.HasExited) child.Kill(true);
-        if (!child.WaitForExit(5000)) throw new TimeoutException("local RDP client did not exit within cleanup wait");
-        Log("boot attempt finished; login observed=" + (created != null) + "; client exit=" + child.ExitCode);
+            // 其他 RDP 连接可能已接管同一 session. 只关闭本次 client, 不按 session ID 断开连接.
+            CloseClient(child);
+            Log("boot attempt finished; login observed=" + (created != null) + "; client exit=" + child.ExitCode);
         }
         finally
         {
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret);
             if (child != null)
             {
-                try
-                {
-                    if (!child.HasExited) { child.Kill(true); child.WaitForExit(5000); }
-                }
+                try { if (!child.HasExited) CloseClient(child); }
                 catch (Exception e) { Log("local client cleanup failed: " + e.Message); }
                 finally { child.Dispose(); }
             }
         }
     }
 
-    static bool IsTarget(Session s) => s.Id != 0 && s.Sid == activeConfig?.AccountSid;
-    static List<Session> Sessions()
+    static void CloseClient(Process child)
+    {
+        try { if (!child.HasExited) child.Kill(); }
+        catch (InvalidOperationException) when (child.HasExited) { }
+        if (!child.WaitForExit(5000)) throw new TimeoutException("local RDP client did not exit within cleanup wait");
+    }
+
+    static string QuerySessionString(int id, int infoClass)
+    {
+        if (!Native.WTSQuerySessionInformation(IntPtr.Zero, id, infoClass, out IntPtr data, out _))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try { return Marshal.PtrToStringUni(data) ?? ""; }
+        finally { Native.WTSFreeMemory(data); }
+    }
+
+    static List<Session> UserSessions(bool resolveSid = false)
     {
         var result = new List<Session>();
         if (!Native.WTSEnumerateSessions(IntPtr.Zero, 0, 1, out IntPtr data, out int count))
@@ -494,21 +553,17 @@ public static class Program
             for (int i = 0; i < count; i++)
             {
                 var s = Marshal.PtrToStructure<Native.WtsSession>(data + i * size);
-                if (Native.WTSQuerySessionInformation(IntPtr.Zero, s.id, 5, out IntPtr user, out int length))
+                if (s.id == 0 || s.state == 6) continue; // services and WTSListen have no signed-in user
+                string username = QuerySessionString(s.id, 5);
+                if (string.IsNullOrWhiteSpace(username)) continue;
+                string sid = "";
+                if (resolveSid)
                 {
-                    try
-                    {
-                        string username = Marshal.PtrToStringUni(user) ?? "";
-                        string domain = "";
-                        if (Native.WTSQuerySessionInformation(IntPtr.Zero, s.id, 7, out IntPtr domainData, out int domainLength))
-                        { try { domain = Marshal.PtrToStringUni(domainData) ?? ""; } finally { Native.WTSFreeMemory(domainData); } }
-                        string sid = "";
-                        if (username.Length > 0)
-                        { try { sid = ((SecurityIdentifier)new NTAccount(domain, username).Translate(typeof(SecurityIdentifier))).Value; } catch (IdentityNotMappedException) { } }
-                        result.Add(new(s.id, username, sid, s.state));
-                    }
-                    finally { Native.WTSFreeMemory(user); }
+                    string domain = QuerySessionString(s.id, 7);
+                    try { sid = ((SecurityIdentifier)new NTAccount(domain, username).Translate(typeof(SecurityIdentifier))).Value; }
+                    catch (IdentityNotMappedException) { } // Check again on the next poll while the logon completes.
                 }
+                result.Add(new(s.id, sid, s.state));
             }
         }
         finally { Native.WTSFreeMemory(data); }
@@ -547,6 +602,9 @@ public static class Program
 
 static class Native
 {
+    public const uint ServiceAcceptSessionChange = 0x80, ServiceControlSessionChange = 0x0e;
+    public const uint WtsSessionLogon = 0x05, WtsSessionDesktopReady = 0x0f;
+    [StructLayout(LayoutKind.Sequential)] public struct WtsSessionNotification { public uint size; public int sessionId; }
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool LogonUser(string user, string domain, IntPtr password, int type, int provider, out IntPtr token);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr OpenSCManager(string? machine, string? database, uint access);
@@ -554,14 +612,14 @@ static class Native
     [DllImport("advapi32.dll", SetLastError=true)] public static extern bool QueryServiceStatusEx(IntPtr service, int level, out ServiceProcessStatus status, int size, out int needed);
     [DllImport("advapi32.dll")] public static extern bool CloseServiceHandle(IntPtr handle);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)] public delegate void ServiceMain(int argc, IntPtr argv);
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)] public delegate void Handler(uint code);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)] public delegate uint Handler(uint code, uint eventType, IntPtr eventData, IntPtr context);
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct ServiceTable { [MarshalAs(UnmanagedType.LPWStr)] public string? name; public ServiceMain? main; }
     [StructLayout(LayoutKind.Sequential)] public struct ServiceStatus { public uint type, state, controls, win32Exit, serviceExit, checkpoint, waitHint; }
     [StructLayout(LayoutKind.Sequential)] public struct ServiceProcessStatus { public ServiceStatus status; public uint processId, flags; }
     [StructLayout(LayoutKind.Sequential)] public struct WtsSession { public int id; public IntPtr name; public int state; }
     [StructLayout(LayoutKind.Sequential)] public struct Blob { public int length; public IntPtr data; }
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool StartServiceCtrlDispatcher([In] ServiceTable[] table);
-    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr RegisterServiceCtrlHandler(string name, Handler handler);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr RegisterServiceCtrlHandlerEx(string name, Handler handler, IntPtr context);
     [DllImport("advapi32.dll", SetLastError=true)] public static extern bool SetServiceStatus(IntPtr handle, ref ServiceStatus status);
     [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr data, out int count);
     [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool WTSQuerySessionInformation(IntPtr server, int id, int cls, out IntPtr data, out int count);

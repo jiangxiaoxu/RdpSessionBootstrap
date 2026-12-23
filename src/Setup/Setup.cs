@@ -85,7 +85,7 @@ static class SetupEntry
                 return label;
             }
             title = AddText(uninstallMode ? "卸载 RDP Session Bootstrap" : "设置开机登录", 20, ForeColor, new Padding(0, 0, 0, 12), FontStyle.Bold);
-            description = AddText(uninstallMode ? "移除本机的开机登录配置和服务." : "开机时自动登录本机, 5 秒后断开连接并保留会话.", 10, Color.FromArgb(71, 85, 105), new Padding(0, 0, 0, 24));
+            description = AddText(uninstallMode ? "移除本机的开机登录配置和服务." : "启动后 10 秒无人登录才自连, 登录后等待 1 至 5 秒断开并保留会话.", 10, Color.FromArgb(71, 85, 105), new Padding(0, 0, 0, 24));
             AddText("当前 Windows 账号", 9, Color.FromArgb(100, 116, 139), new Padding(0, 0, 0, 6));
             var account = new Label { Text = WindowsIdentity.GetCurrent().Name, AutoEllipsis = true, Dock = DockStyle.Top, Height = 26, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 0, 0, 20) };
             accountTip.SetToolTip(account, account.Text);

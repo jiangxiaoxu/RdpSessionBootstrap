@@ -19,7 +19,7 @@
 
 ## 版本
 
-项目版本统一由仓库根目录 `Directory.Build.props` 的 `Version` 定义, 初始为 `0.1.0`. 使用 `major.minor.patch` 三段数字. 后续发布只需更新这里, 再运行 `build.ps1`.
+项目版本统一由仓库根目录 `Directory.Build.props` 的 `Version` 定义, 使用 `major.minor.patch` 三段数字. 当前本地构建输出 `artifacts/RdpSessionBootstrap-Setup-0.2.0.exe`. 更改版本后重新运行 `build.ps1` 即可生成对应安装包. 构建脚本不会发布到 GitHub.
 
 服务, 安装界面和单文件入口共用该版本. 程序的 ProductVersion, 安装界面及 Windows 卸载登记使用三段版本; AssemblyVersion, FileVersion 和 Windows manifest 使用追加 `.0` 的四段版本. 分发 EXE 文件名包含三段版本号. FreeRDP 等第三方依赖保留自己的独立版本.
 
@@ -47,4 +47,11 @@
 
 ## 验证
 
-初始化时检查客户端的 `/version` 和 `/help`. 完整安装和开机登录验收需要在安装界面输入真实账号密码. 编译成功不能替代冷启动, 五秒断开保留会话以及中途被其他 RDP 接管的验收, 具体见 README.
+运行 `dotnet run --project tests/ServiceTests/ServiceTests.csproj -c Release` 检查等待时序、桌面就绪及证书选择. 这些测试只使用模拟时钟和内存证书, 不连接 RDP 或访问账号配置.
+
+初始化时检查客户端的 `/version` 和 `/help`. 首次安装需要在安装界面输入真实账号密码. 构建后仍需在 Windows 上验收以下场景.
+
+- 冷启动后无人登录时, 服务观察满 10 秒才尝试登录. 启动时、观察期间或认证前发现任一账号的登录会话时跳过, 包括已断开的会话.
+- 目标会话进入 `Active` 后, 桌面已就绪时约 1 秒退出客户端, 通知延迟时最多等到第 5 秒. 会话和自启动程序继续运行. 外部 RDP 接管时新连接不受影响. 客户端提前退出或服务停止时不再等待.
+- Windows 自动续期 RDP 自签名证书后, 仅在本机证书库、主机名和监听器绑定都匹配时使用新 SHA-256 指纹校验连接. 其他证书冲突应中止登录.
+- 检查安装、升级、卸载及 UAC 流程, 确认升级保留配置、凭据和日志. 历史验证范围见 [README](README.md#构建与验证).
